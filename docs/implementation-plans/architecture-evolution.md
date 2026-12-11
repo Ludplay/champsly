@@ -577,30 +577,59 @@ Decisions:
 ### Phase 7 — Testing Strategy
 *Goal: a test suite that catches real bugs, not one that passes trivially.*
 
+**Conventions (all steps):**
+- Jest 30 + `@swc/jest` with a plain `jest.config.js`. TypeScript 7 has no JS compiler API, so `ts-jest` and `jest.config.ts` (needs `ts-node`) don't work; tests are type-checked by `npm run typecheck` (`tests/tsconfig.json`, `noEmit`, so `npm run build` never emits tests).
+- Tests live in `backend/tests/{unit,integration,contract}/`, mirroring `src/`, named `*.test.ts`; shared fakes in `tests/fakes/`, helpers in `tests/support/`.
+- Scripts: `test`, `test:unit`, `test:integration`, `test:contract` (Jest `projects`). New dependencies also need `docker compose exec champsly-backend npm install`.
+
 **Steps:**
 
-- [ ] **7.1 Unit tests for domain entities and value objects**
-  - Install `jest`.
-  - Test every invariant enforced by entities: `Tournament.start()` throws if no players; `Score` rejects negative values; `Match.recordResult()` transitions status correctly.
-  - No DB, no Sequelize, no Awilix — pure functions.
+- [✅] **7.1 Unit tests for domain entities and value objects**
+  - Install `jest`, `@swc/core`, `@swc/jest`, `@types/jest`.
+  - Test every invariant: `Score` rejects negative/non-integer values and `winner()` handles draws; `Email` normalizes and rejects; the `isXStatus` guards; `Match.recordResult()` sets scores, winner and `finished`; `Tournament.canStart()`/`canFinish()` per status; `Group.canAddPlayer()`; `DomainEvent` keeps rehydrated metadata; `GroupStandingsService` standings math.
+  - Entities are Sequelize models: build them with `Model.build()` on a `Sequelize` instance that never connects (`tests/support/build-entity.ts`). No DB I/O, no Awilix.
   - *Why? Because* domain logic is simultaneously the most valuable and the most fragile part of the system — a bug in `Score.winner()` corrupts every match result in the entire application. Pure unit tests run in milliseconds, have zero external dependencies, and give you a tight feedback loop that catches regressions before they leave your editor.
+  - RESULT:
+  -- 8 suites, 88 tests in `tests/unit/` (~2s): `Score`, `Email`, status guards, `Match`/`Tournament`/`Group` behavior, `DomainEvent` identity, `accumulateStandings`/`mergeGroupStandings`.
+  -- `jest.config.js` uses Jest `projects` (only `unit` so far); scripts `test`, `test:unit`, `typecheck`. Verified: breaking `Score.winner()` fails 2 tests.
 
-- [ ] **7.2 Unit tests for command/query handlers**
-  - Mock repositories via simple in-memory implementations (not `jest.mock` of Sequelize).
-  - Test that correct domain events are collected after handler execution.
+- [✅] **7.2 Unit tests for command handlers**
+  - Fakes in `tests/fakes/` implement the ports in `src/shared/repositories/*.types.ts` in memory (not `jest.mock` of Sequelize), plus a `FakeTransactionManager` that records commit/rollback.
+  - Handlers write events to the outbox, so assertions read the in-memory `OutboxRepository`.
+  - Cover `CreateTournament` (`TournamentCreated`), `UpdateMatch` (`MatchResultRecorded`; plain update emits nothing; not-found/forbidden), `DeleteMatch` (`MatchDeleted`), `GenerateGroupsPhaseMatches` (every pair once, no player twice per round), `Registration` (`UserRegistered`; duplicate email → conflict) and `PhaseCompletionConsumer` (`PhaseCompleted`). A throwing repository leaves no outbox row.
   - *Why? Because* handlers orchestrate the most complex flows — create tournament → assign players → create groups → create phases. Testing them with in-memory repository fakes is far faster and more targeted than integration tests, and specifically proves that the handler emits the right events and calls the right repository methods in the right order, independent of DB behavior.
+  - RESULT:
+  -- 6 suites, 67 tests (unit total 155, ~6s). Fakes share `InMemoryTable` (unsaved `Model.build()` rows); `tests/support/in-memory-world.ts` wires them with the real ownership services. The outbox fake only returns events whose transaction committed.
+  -- Round-robin checked for 2–8 players; breaking the rotation fails 6 tests. `GenerateGroupsPhaseMatches` resolves with errors instead of throwing (pinned by a test).
 
-- [ ] **7.3 Integration tests**
-  - Use `testcontainers` to spin up a real Postgres instance per test run.
-  - Run migrations before tests.
-  - Test full request → DB cycles via `supertest`.
+- [✅] **7.3 Integration tests**
+  - Install `testcontainers`, `@testcontainers/postgresql`, `supertest`, `@types/supertest`.
+  - Split `app.ts`: `src/infra/http/create-app.ts` builds the Express app (no `listen`, no Kafka, no tracing import); `app.ts` keeps startup and shutdown. Add a `test` entry to `config-sequelize.ts` and `config-sequelize-read.ts`. Rate limiters skip `NODE_ENV=test`.
+  - Jest `globalSetup` loads `backend/.env.test` (Postgres image, `NODE_ENV`, test JWT secret), starts one Postgres container, exports its `DB_*`/`DB_READ_*` and runs the migrations; `globalTeardown` stops it. Every test registers its own users, so files share the database without truncation. Runs on the host (needs the Docker socket), not inside the backend container.
+  - Cover auth (register → verify with a stored token → login → refresh → logout), tournament CRUD and ownership, create tournament → generate matches → record result (rows and outbox rows in one transaction), and zod 400s. Kafka projections are out of scope: the relay and processor don't run with `NODE_ENV=test`.
   - *Why? Because* unit tests with in-memory repositories can pass while the actual SQL queries, Sequelize associations, or migration schemas are broken. Integration tests against a real DB catch the gap between what you think the ORM does and what it actually does — Sequelize association bugs, missing indexes, and migration drift are all invisible to pure unit tests.
+  - RESULT:
+  -- 3 suites, 33 tests (`auth`, `tournaments`, `match-flow`), ~10s including container start; `npm run test:integration`. Dev stack unchanged after the split (`/health/ready` 200).
+  -- Found: `DELETE /tournament/:id` returns 500 for any tournament with groups/phases (FKs without `onDelete`); left untested and unfixed for now.
 
-- [ ] **7.4 Contract tests for Kafka events**
-  - Define Avro/JSON Schema for each domain event.
-  - Test that producers emit payloads conforming to the schema.
-  - Test that consumers can deserialize those payloads.
+- [✅] **7.4 Contract tests for Kafka events**
+  - Install `ajv`, `ajv-formats`. One JSON Schema per topic in `src/shared/events/schemas/<topic>.schema.json`, validating the whole envelope (`schemaVersion`, `eventType`, `payload`). JSON Schema, not Avro: there is no schema registry.
+  - Producer side: every event passed through `serializeEvent()` matches its schema.
+  - Consumer side: a schema-valid fixture passed through `deserializeEvent()` yields the right class with equal fields; a wrong `schemaVersion` throws `UnsupportedEventSchemaError`.
+  - Every registration in `event-registry.ts` must have a schema, so a new event without one fails the suite.
   - *Why? Because* consumers and producers evolve independently across time (and potentially across services). A producer that renames a field in an event payload silently breaks every consumer that depends on it — the breakage only surfaces at runtime. Schema contracts make that breakage a failing test before the code is even deployed.
+  - RESULT:
+  -- 6 draft-07 schemas (`additionalProperties: false`, so renamed or extra fields fail); `tests/contract/`, 52 tests (<1s), `npm run test:contract`. Samples include nullable `groupId`/`winnerPlayerId` and empty standings; producer→consumer round trip must give an equal event.
+  -- Guards: schema files ↔ registrations ↔ samples match 1:1, and each schema's `schemaVersion`/`eventType` equals the registry's. Verified: adding a field to `UserRegistered` fails the producer check.
+
+- [✅] **7.5 Coverage report**
+  - Jest coverage with `coverageProvider: 'v8'`; `collectCoverageFrom` is `src/**/*.ts` and `app.ts`, excluding `*.types.ts`, `*.d.ts`, migrations and seeders.
+  - `coverageReporters: ['html', 'text-summary']` writes `backend/coverage/index.html` (per-file statements/branches/functions/lines) and prints a summary; `coverage/` is git-ignored.
+  - Scripts: `test:coverage` (all suites in one run, so integration tests count) and `test:unit:coverage` (no Docker). After the first run, set `coverageThreshold` to the measured global baseline, rounded down.
+  - *Why? Because* percentages show which layers the suite never touches, and the HTML view shows the exact unexecuted lines and branches instead of guessing. The threshold keeps coverage from silently dropping.
+  - RESULT:
+  -- Baseline (full run, 240 tests): statements/lines 75.99%, branches 92.1%, functions 61.47%; threshold set to 75/92/61/75. `test:unit:coverage` (23%) passes `--coverageThreshold={}`.
+  -- V8 caveats: imported-but-unused files get ~20% from top-level code, and never-loaded files report 100% branches. Kafka relay, bus and processor are the main gaps (~20–24%).
 
 ---
 

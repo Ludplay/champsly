@@ -1,0 +1,23 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "tournament.created",
+  "title": "TournamentCreated v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "eventType", "payload"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "eventType": { "const": "TournamentCreated" },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["eventId", "occurredOn", "aggregateId", "name"],
+      "properties": {
+        "eventId": { "type": "string", "format": "uuid" },
+        "occurredOn": { "type": "string", "format": "date-time" },
+        "aggregateId": { "type": "integer", "minimum": 1 },
+        "name": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

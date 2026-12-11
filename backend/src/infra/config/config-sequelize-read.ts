@@ -12,6 +12,7 @@ const readConfig: EnvConfig = {
     port: process.env.DB_READ_PORT
         ? Number(process.env.DB_READ_PORT)
         : (process.env.DB_PORT ? Number(process.env.DB_PORT) : undefined),
+    ...(process.env.NODE_ENV === 'test' && { logging: false }),
 };
 
 export = readConfig;

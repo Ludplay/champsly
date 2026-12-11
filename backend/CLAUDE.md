@@ -15,9 +15,25 @@ npm run dev
 npm run migrate
 # or directly:
 npx sequelize db:migrate
+
+# Tests (run on the host, not in the container — integration tests start their own Postgres via Testcontainers)
+npm test                  # unit + integration + contract
+npm run test:unit         # no Docker needed
+npm run test:integration
+npm run test:contract
+npm run test:coverage     # HTML report in coverage/index.html, enforces coverageThreshold
+npm run typecheck         # tsc -p tests (src + tests, no emit)
 ```
 
-No test suite is configured. The app runs on port **4001**.
+The app runs on port **4001**.
+
+## Tests
+
+Jest 30 + `@swc/jest` (`jest.config.js`, three `projects`). TypeScript 7 has no JS compiler API, so `ts-jest` and a `jest.config.ts` don't work. Tests live in `tests/{unit,integration,contract}/`, mirroring `src/`, named `*.test.ts`.
+
+- **Unit:** entities are Sequelize models built with `Model.build()` on a never-connected instance (`tests/support/offline-models.ts`). Handlers run against in-memory repositories in `tests/fakes/`, wired by `tests/support/in-memory-world.ts`; the outbox fake only returns events whose fake transaction committed.
+- **Integration:** `globalSetup` loads `.env.test`, starts one Postgres container, exports `DB_*`/`DB_READ_*` and runs the migrations. Tests drive `createApp()` (`src/infra/http/create-app.ts`) with Supertest. Each test registers its own users, so files share the database without truncation. With `NODE_ENV=test` the rate limiters, the outbox relay and the stream processor are off, so Kafka-driven state (standings, verification emails) isn't covered.
+- **Contract:** every topic in `event-registry.ts` needs a JSON Schema in `src/shared/events/schemas/<topic>.schema.json` (`additionalProperties: false`) and a sample in `tests/contract/support/event-samples.ts`; the suite fails otherwise. Changing an event's fields means updating its schema in the same change.
 
 ## Docker Dev Environment
 

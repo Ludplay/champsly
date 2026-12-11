@@ -1,0 +1,36 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "group.standings",
+  "title": "GroupStandingsUpdated v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "eventType", "payload"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "eventType": { "const": "GroupStandingsUpdated" },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["eventId", "occurredOn", "aggregateId", "standings"],
+      "properties": {
+        "eventId": { "type": "string", "format": "uuid" },
+        "occurredOn": { "type": "string", "format": "date-time" },
+        "aggregateId": { "type": "integer", "minimum": 1 },
+        "standings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["playerId", "wins", "points", "matchesPlayed"],
+            "properties": {
+              "playerId": { "type": "integer", "minimum": 1 },
+              "wins": { "type": "integer", "minimum": 0 },
+              "points": { "type": "integer", "minimum": 0 },
+              "matchesPlayed": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

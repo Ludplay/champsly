@@ -3,6 +3,9 @@ const rateLimit = require('express-rate-limit');
 
 const WRITE_METHODS = ['POST', 'PUT', 'DELETE'];
 
+// Integration tests send far more requests per minute than a real client from one IP.
+const isTestEnvironment = process.env.NODE_ENV === 'test';
+
 const handler = (req: Request, res: Response) => {
     res.status(429).json({ error: 'Too many requests, please try again later.' });
 };
@@ -12,7 +15,8 @@ export const globalLimiter = rateLimit({
     limit: 40,
     standardHeaders: true,
     legacyHeaders: false,
-    handler
+    handler,
+    skip: () => isTestEnvironment
 });
 
 export const writeLimiter = rateLimit({
@@ -21,7 +25,7 @@ export const writeLimiter = rateLimit({
     standardHeaders: true,
     legacyHeaders: false,
     handler,
-    skip: (req: Request) => !WRITE_METHODS.includes(req.method)
+    skip: (req: Request) => isTestEnvironment || !WRITE_METHODS.includes(req.method)
 });
 
 // Tighter than the global limiter — blunts credential stuffing (login) and
@@ -31,5 +35,6 @@ export const authLimiter = rateLimit({
     limit: 10,
     standardHeaders: true,
     legacyHeaders: false,
-    handler
+    handler,
+    skip: () => isTestEnvironment
 });

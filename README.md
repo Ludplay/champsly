@@ -31,6 +31,8 @@ Everything lives in one repository deliberately — see the "Monorepo structure 
 
 **Backend** — Node.js, Express, TypeScript, Sequelize (PostgreSQL), Awilix (dependency injection), Zod (validation), Pino (structured logging), OpenTelemetry (tracing), prom-client (metrics), Sentry (error tracking).
 
+**Testing** — Jest 30 with `@swc/jest`, Testcontainers (PostgreSQL) + Supertest for integration tests, Ajv (JSON Schema) for Kafka event contracts, V8 coverage with an HTML report.
+
 **Frontend** — React 19, TypeScript, Vite, Tailwind CSS, shadcn/ui, axios.
 
 **Local infrastructure** — Docker Compose, PostgreSQL, Kafka (3-node KRaft cluster, `kafkajs` client) + kafka-ui, and an observability stack: Jaeger, Prometheus + kafka-exporter, Loki + Grafana Alloy, Grafana.
@@ -76,6 +78,30 @@ Error tracking is optional: set `SENTRY_DSN` in `backend/.env` to a sentry.io pr
 
 Source changes on the host are picked up live in both containers — no rebuild needed for day-to-day development. See `backend/CLAUDE.md` for details on the Docker dev workflow (in particular, why `npm install` for a new backend dependency has to run *inside* the container, not on the host).
 
+## Running tests
+
+Backend tests run on the host, not inside the container: the integration tests start their own PostgreSQL container through the Docker socket. They need Node.js and Docker on the host, and nothing from the Compose stack — the dev database is never touched.
+
+```bash
+cd backend
+npm install
+
+npm test                    # all suites
+npm run test:unit           # entities, value objects, handlers (in-memory fakes) — no Docker, a few seconds
+npm run test:integration    # HTTP → real PostgreSQL via Testcontainers + Supertest
+npm run test:contract       # Kafka event payloads against their JSON Schemas
+npm run test:coverage       # all suites + HTML report in backend/coverage/index.html
+npm run typecheck           # type-checks src/ and tests/
+```
+
+| Suite | Location | What it proves |
+|---|---|---|
+| Unit | `backend/tests/unit/` | Domain invariants (`Score`, `Email`, `Match.recordResult`…), standings math, and command handlers run against in-memory repositories — including which events reach the outbox |
+| Integration | `backend/tests/integration/` | Real requests through the Express app into a migrated PostgreSQL: auth flow (register, verify, login, refresh rotation and theft detection, logout), tournament ownership, match generation and result recording with their outbox rows |
+| Contract | `backend/tests/contract/` | Every Kafka event matches its schema in `backend/src/shared/events/schemas/` and survives a producer → consumer round trip; a renamed or added field fails the build |
+
+Integration-test settings (PostgreSQL image, test JWT secret, log level) live in `backend/.env.test`. `test:coverage` enforces a minimum coverage threshold, so a drop below the current baseline fails the run.
+
 ## API
 
 Routes are versioned under `/api/v1` (with one `/api/v2` route as a worked example of evolving a response shape without breaking existing clients — see plan step 1.8). A Postman collection is available at [`backend/docs/collection_postman.json`](backend/docs/collection_postman.json).
@@ -108,7 +134,7 @@ A snapshot as of Phase 6 completion: solid boxes are implemented and wired, incl
 
 ## Project status
 
-Phases 1 through 6 of the [architecture evolution plan](docs/implementation-plans/architecture-evolution.md) are complete:
+Phases 1 through 7 of the [architecture evolution plan](docs/implementation-plans/architecture-evolution.md) are complete:
 
 - **Phase 1 — Foundation Hardening:** environment config, global error handling, request validation, structured logging, API versioning, rate limiting, Docker Compose, a full TypeScript migration, and repository interfaces enforcing dependency inversion.
 - **Phase 2 — Entities & Value Objects (DDD-lite):** type-safe value objects (`TournamentStatus`, `MatchStatus`, `Score`, `PhaseType`), entity behavior moved onto the models (`Tournament.canStart/canFinish`, `Match.recordResult`, `Group.canAddPlayer`), standings computation extracted out of the repository into a pure service, `CreateTournamentInteractor` decoupled from other interactors, and an in-memory domain event bus (`TournamentCreated`, `MatchResultRecorded`, `PhaseCompleted`).
@@ -116,8 +142,9 @@ Phases 1 through 6 of the [architecture evolution plan](docs/implementation-plan
 - **Phase 4 — CQRS:** write interactors renamed to command handlers (16) and read interactors to query handlers (12), each dispatched through a `CommandBus`/`QueryBus` instead of controllers resolving them by name, query handlers returning DTOs (`src/application/dtos/`) instead of raw Sequelize rows, and a second `readModels` Sequelize connection with its own `*ReadRepository` set and read-bound `TournamentOwnershipService` — pointed at the same database today, repointable to a real read replica later via env vars alone.
 - **Phase 5 — Event-Driven Architecture with Kafka:** a 3-node KRaft Kafka cluster (plus `kafka-ui`), a `KafkaEventBus` on `kafkajs` with an event registry, `schemaVersion`ed events, retries and per-topic dead-letter queues, consumers for verification email and automatic phase completion, group standings rebuilt as an event-sourced projection by a stream processor with a changelog-backed state store and exactly-once Kafka transactions, and a transactional outbox (`TransactionManager`, `outbox` table, `OutboxRelay`, `processed_events` deduplication) so publishing is atomic with the Postgres write.
 - **Phase 6 — Observability:** OpenTelemetry tracing exported to Jaeger, with trace context carried through the outbox (`traceparent` column → Kafka header) so a request and the consumers it triggers form one trace; Sentry error tracking tagged with the same trace ID; Prometheus metrics (`/metrics`, HTTP latency, published events, tournaments by status) plus kafka-exporter for consumer lag; container logs shipped by Grafana Alloy to Loki; a provisioned Grafana with a tournament dashboard and trace links from logs; and `/health` / `/health/ready` endpoints for orchestrator probes.
+- **Phase 7 — Testing Strategy:** 240 backend tests in three Jest projects — unit tests for entities, value objects and command handlers (against in-memory repository fakes, checking the events written to the outbox), integration tests through the HTTP API into a real PostgreSQL started by Testcontainers, and contract tests validating every Kafka event against a JSON Schema in both directions — plus an HTML coverage report with an enforced threshold. The Express app was split out into `createApp()` so tests can drive it without Kafka or a listening socket.
 
-Phase 7 (testing) onward — AWS via LocalStack, Kubernetes, real AWS deployment — is planned but not yet started; see the plan for the full roadmap and the reasoning behind each step.
+Phase 8 onward — AWS via LocalStack, Kubernetes, real AWS deployment — is planned but not yet started; see the plan for the full roadmap and the reasoning behind each step.
 
 ## License
 

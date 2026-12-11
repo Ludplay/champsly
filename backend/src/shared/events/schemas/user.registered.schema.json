@@ -1,0 +1,23 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "user.registered",
+  "title": "UserRegistered v1",
+  "description": "Carries only the user id: no PII or tokens go into the broker.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "eventType", "payload"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "eventType": { "const": "UserRegistered" },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["eventId", "occurredOn", "aggregateId"],
+      "properties": {
+        "eventId": { "type": "string", "format": "uuid" },
+        "occurredOn": { "type": "string", "format": "date-time" },
+        "aggregateId": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "match.deleted",
+  "title": "MatchDeleted v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "eventType", "payload"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "eventType": { "const": "MatchDeleted" },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["eventId", "occurredOn", "aggregateId", "tournamentId", "phaseId", "groupId", "player1Id", "player2Id"],
+      "properties": {
+        "eventId": { "type": "string", "format": "uuid" },
+        "occurredOn": { "type": "string", "format": "date-time" },
+        "aggregateId": { "type": "integer", "minimum": 1 },
+        "tournamentId": { "type": "integer", "minimum": 1 },
+        "phaseId": { "type": "integer", "minimum": 1 },
+        "groupId": { "type": ["integer", "null"], "minimum": 1 },
+        "player1Id": { "type": "integer", "minimum": 1 },
+        "player2Id": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}

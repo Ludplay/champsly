@@ -12,8 +12,14 @@ const baseConfig: EnvConfig = {
     port: process.env.DB_PORT ? Number(process.env.DB_PORT) : undefined,
 };
 
+const testConfig: EnvConfig = {
+    ...baseConfig,
+    logging: false,
+};
+
 const config: Record<string, EnvConfig> = {
     development: baseConfig,
+    test: testConfig,
     production: baseConfig,
 };
 
