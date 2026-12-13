@@ -17,3 +17,23 @@ output "backend_security_group_id" {
 output "database_security_group_id" {
   value = aws_security_group.database.id
 }
+
+output "backend_instance_id" {
+  value = aws_instance.backend.id
+}
+
+output "backend_public_ip" {
+  value = aws_eip.backend.public_ip
+}
+
+output "backend_public_dns" {
+  value = aws_eip.backend.public_dns
+}
+
+output "ssh_command" {
+  value = "ssh -i ~/.ssh/champsly-prod ec2-user@${aws_eip.backend.public_ip}"
+}
+
+output "database_endpoint" {
+  value = aws_db_instance.main.address
+}

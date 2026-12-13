@@ -3,6 +3,34 @@ variable "region" {
   default = "us-east-1"
 }
 
+variable "domain_name" {
+  description = "Apex domain; its Route53 hosted zone already exists."
+  type        = string
+  default     = "champsly.com"
+}
+
+variable "instance_type" {
+  type    = string
+  default = "t4g.small"
+}
+
+variable "db_instance_class" {
+  type    = string
+  default = "db.t4g.micro"
+}
+
+variable "repo_url" {
+  description = "Public repository the instance clones on first boot."
+  type        = string
+  default     = "https://github.com/Ludplay/champsly.git"
+}
+
+variable "ssh_public_key_path" {
+  description = "Public half of the SSH key used to log in as ec2-user."
+  type        = string
+  default     = "~/.ssh/champsly-prod.pub"
+}
+
 variable "vpc_cidr" {
   type    = string
   default = "10.0.0.0/16"

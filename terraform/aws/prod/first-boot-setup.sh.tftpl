@@ -1,0 +1,41 @@
+#!/bin/bash
+# Runs once, as root, on the instance's first boot (EC2 user data). Log: /var/log/champsly-first-boot.log
+set -euxo pipefail
+exec > >(tee /var/log/champsly-first-boot.log) 2>&1
+
+# The instance has no public IP until Terraform attaches the Elastic IP, a few seconds after launch.
+for attempt in $(seq 1 30); do
+  curl -fsS --max-time 5 -o /dev/null https://github.com && break
+  sleep 10
+done
+
+# Image builds (npm ci + tsc) next to the running stack can exceed 2 GB of RAM.
+fallocate -l 2G /swapfile
+chmod 600 /swapfile
+mkswap /swapfile
+swapon /swapfile
+echo '/swapfile none swap defaults 0 0' >> /etc/fstab
+
+dnf install -y docker git
+systemctl enable --now docker
+usermod -aG docker ec2-user
+
+# Compose and Buildx aren't packaged for Amazon Linux 2023.
+mkdir -p /usr/local/lib/docker/cli-plugins
+curl -fsSL -o /usr/local/lib/docker/cli-plugins/docker-compose \
+  https://github.com/docker/compose/releases/download/v5.1.3/docker-compose-linux-aarch64
+curl -fsSL -o /usr/local/lib/docker/cli-plugins/docker-buildx \
+  https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-arm64
+chmod +x /usr/local/lib/docker/cli-plugins/*
+
+git clone ${repo_url} /opt/champsly
+cd /opt/champsly
+
+# The instance role's credentials can take a few seconds to become usable after launch.
+for attempt in $(seq 1 10); do
+  AWS_REGION=${region} bash ./deploy/render-env.sh && break
+  sleep 10
+done
+test -s backend/.env.prod
+
+docker compose -f docker-compose.prod.yml up -d --build

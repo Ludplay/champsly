@@ -5,6 +5,9 @@ FROM node:25 AS build
 
 WORKDIR /app
 
+# AWS's CA bundle, so the Postgres client can verify RDS's TLS certificate (DB_SSL_CA_PATH).
+ADD --chmod=644 https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem /etc/ssl/rds/global-bundle.pem
+
 COPY package*.json ./
 
 RUN npm ci
@@ -36,6 +39,7 @@ WORKDIR /app
 COPY --from=prune /app/package.json ./
 COPY --from=prune /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
+COPY --from=build /etc/ssl/rds/global-bundle.pem /etc/ssl/rds/global-bundle.pem
 
 USER node
 

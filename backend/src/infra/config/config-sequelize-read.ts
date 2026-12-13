@@ -1,5 +1,6 @@
 import { Dialect } from 'sequelize';
 import { EnvConfig } from './config-sequelize.types';
+import { buildDbSslOptions } from './db-ssl-options';
 
 require('dotenv').config({ quiet: true });
 
@@ -12,6 +13,7 @@ const readConfig: EnvConfig = {
     port: process.env.DB_READ_PORT
         ? Number(process.env.DB_READ_PORT)
         : (process.env.DB_PORT ? Number(process.env.DB_PORT) : undefined),
+    dialectOptions: buildDbSslOptions(),
     ...((process.env.NODE_ENV === 'test' || process.env.NODE_ENV === 'production') && { logging: false }),
 };
 
