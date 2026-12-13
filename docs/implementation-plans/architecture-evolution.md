@@ -720,41 +720,81 @@ Decisions:
 ### Phase 10 — Real AWS Deployment (Minimal-Cost Production)
 *Goal: the project is genuinely live on the public internet, on real AWS, for the lowest realistic monthly cost — and every "textbook" service skipped for cost reasons is a documented, deliberate trade-off, not an oversight. This phase is deliberately independent of Phase 9: it does not use EKS, so it doesn't need the Kubernetes work done first.*
 
+**Order:** Phase 10 runs directly after Phase 7, before Phases 8 and 9. It needs neither: Terraform is learned against real AWS behind the 10.1 budget alarm, and the first deployment ships no Phase 8 resources (Secrets Manager, S3 archive, SNS, notifier Lambda). Phase 8 then targets the live account or LocalStack, and Phase 9 stays local.
+
+**Go-live path:** only the steps needed for a working public URL come first; everything else runs after launch.
+1. Go live: 10.0 ✅ → 10.1 ✅ → 10.2 ✅ → 10.3 ✅ → 10.4 → 10.5 → 10.6 → 10.8 → 10.9. 10.9 gives the first fully working URL (`https://<domain>` plus `api.<domain>`; the `SameSite=Strict` refresh cookie fails on the default AWS hostnames).
+   - Until 10.10 exists, deploy by hand over SSH or SSM: `git pull && docker compose -f docker-compose.prod.yml up -d --build`.
+   - Sentry is the only production observability until 10.11.
+2. After launch, in this order:
+   - 10.10 CI/CD — stops manual deploys from drifting away from the repo.
+   - 10.11 Production observability — Alloy + Grafana Cloud; re-enables tracing (removes `OTEL_SDK_DISABLED`).
+   - 10.7 Lambda `schedule-preview` route — a separate feature the site doesn't need.
+
 **Steps:**
 
-- [ ] **10.1 Billing guardrails — before anything else exists**
+- [✅] **10.0 Production image and Compose file**
+  - `backend/Dockerfile` becomes multi-stage: a `build` stage (`npm ci`, `npm run build`; the dev service targets it and keeps `npm run dev` and its bind mounts), a `prune` stage (`npm prune --omit=dev`), and a `production` stage on `node:25-slim` (non-root, `CMD ["node", ...]` so SIGTERM reaches the graceful shutdown). `.dockerignore` keeps `.env*` out of every image.
+  - Migrations need `sequelize-cli` and `tsx` (dev dependencies): a `champsly-migrate` container from the `build` stage runs `npm run migrate` on every `up`, and the backend `depends_on` it with `service_completed_successfully`.
+  - Topic settings come from env in `kafka-client.ts`: `KAFKA_TOPIC_REPLICATION_FACTOR` (default `3`) and `KAFKA_TOPIC_MIN_INSYNC_REPLICAS` (default `2`). Production sets both to `1`.
+  - New `docker-compose.prod.yml` at the repo root (project name `champsly-prod`): migrate, backend (published on port 80), one KRaft broker (combined roles, internal topic RFs `1`, 256 MB heap, port-check healthcheck), kafka-exporter. Alloy joins in 10.11; until then `OTEL_SDK_DISABLED=true`. No Postgres (RDS, 10.5), no frontend (S3, 10.8), no Jaeger/Prometheus/Grafana/Loki/kafka-ui. Every service has a `mem_limit`. Sequelize SQL logging is off in `production`.
+  - Production env file `backend/.env.prod` (git-ignored, only on the instance; template `backend/.env.prod.example`): DB vars (10.5), `CORS_ORIGIN`/`PUBLIC_URL` = the frontend origin (10.9), `JWT_ACCESS_SECRET`, `SENTRY_DSN`. `NODE_ENV`, `KAFKA_BROKERS` and the topic settings are fixed in the Compose file.
+  - Verify locally before any AWS work: `docker-compose.prod.local.yml` adds a throwaway Postgres and publishes the API on 4002; `/health/ready` 200, register → login works, and a recorded match result reaches the standings projection through Kafka.
+  - *Why? Because* the dev Compose file can't run on a small instance: three 1 GB brokers plus the observability backends need ~10 GB, the image runs `nodemon` from bind-mounted source, and topic creation with RF 3 fails on one broker. One broker gives up broker fault tolerance, which a single-instance, single-AZ deployment doesn't have anyway.
+  - RESULT:
+  -- Local run: migrations applied, `/health/ready` 200 (database, read database, Kafka), register/login/players/tournament/matches/result all 200, refresh cookie `Secure`, and the result reached `group_standings`. Idle memory: backend 111 MB, Kafka 365 MB, kafka-exporter 9 MB. A restart shuts down gracefully and comes back clean. 207 unit + contract tests pass.
+  -- Images: production 555 MB; the `build` image (migrations) 2.3 GB, so the 10.4 root volume needs ≥ 20 GB.
+  -- First start on an empty broker only: the standings processor's state-store restore hits "not the leader" on the just-created changelog topic, the processor fails its retries, and kafkajs restarts it ~30 s later, after which it works. Not fixed. `TimeoutNegativeWarning` at startup comes from kafkajs on Node ≥ 23 and is harmless.
+
+- [✅] **10.1 Billing guardrails — before anything else exists**
   - Create an AWS Budget (e.g. $10/month) with alerts at 50/80/100% via SNS or email.
   - Create a dedicated IAM user with MFA for all CLI/Terraform work; the root account is never used day-to-day.
   - *Why? Because* a personal AWS account has no one else watching it — a misconfigured or forgotten resource (an idle NAT Gateway, an oversized instance left running) can generate real charges silently. A budget alert is free and costs nothing to set up first; it should exist before the first billable resource does, not after a surprise invoice.
+  - RESULT:
+  -- Budgets already existed (console): $20 and $30 monthly cost budgets, credits and refunds excluded, email alerts at actual 85%/100% and forecasted 100%; Cost Anomaly Detection sends a daily email. No CloudWatch billing alarms (the budgets cover it).
+  -- IAM user `champsly-admin` (group with `AdministratorAccess`, MFA, one access key) used through the `champsly` CLI profile, region `us-east-1`. Root has MFA and no access keys; billing access for IAM users is on.
 
-- [ ] **10.2 Terraform remote backend**
-  - Create an S3 bucket + DynamoDB lock table dedicated to Terraform state for real AWS, separate from the LocalStack config in 8.7.
-  - *Why? Because* this state now represents a real, billed account — losing or corrupting it, or two applies racing each other, is a real risk here in a way it never was against LocalStack. A remote backend with locking is standard practice, and setting it up by hand is itself hands-on practice with S3 + DynamoDB on real AWS.
+- [✅] **10.2 Terraform remote backend**
+  - A `terraform/aws/bootstrap/` stack creates one S3 bucket for every real-AWS state (one key per stack), separate from the LocalStack config in 8.7: versioned, SSE-S3 encrypted, public access blocked, HTTPS-only bucket policy, noncurrent versions expire after 90 days, `prevent_destroy`.
+  - Locking uses the S3 backend's lock file (`use_lockfile = true`, Terraform ≥ 1.11), not a DynamoDB table: the DynamoDB lock is deprecated.
+  - The stack applies with local state first, then moves its own state into the bucket (`terraform init -migrate-state`). Credentials come from `AWS_PROFILE=champsly`, never from the `.tf` files.
+  - *Why? Because* this state now represents a real, billed account — losing or corrupting it, or two applies racing each other, is a real risk here in a way it never was against LocalStack. A remote backend with locking is standard practice.
+  - RESULT:
+  -- Bucket `champsly-terraform-state-2f8156ac` (us-east-1, AWS provider 6.75.0): 7 resources applied; state at `bootstrap/terraform.tfstate`. A fresh plan shows no changes, and the lock is taken and released.
+  -- Checked from AWS: versioning on, all four public-access blocks on, AES256 encryption, the deny-insecure-transport policy and both lifecycle rules present; an anonymous HTTPS request returns 403.
+  -- Every later stack copies `bootstrap/backend.tf` with its own `key`.
 
-- [ ] **10.3 Minimal VPC networking**
-  - One VPC, one public subnet (single-AZ — Multi-AZ is a documented, deliberate skip for cost, revisited in 11.2), an Internet Gateway, and a security group restricted to port 22 (your IP only), 80, and 443.
+- [✅] **10.3 Minimal VPC networking**
+  - New stack `terraform/aws/prod/` (state key `prod/terraform.tfstate`), which holds all of 10.3–10.9.
+  - One VPC, one public subnet for the instance (single-AZ — Multi-AZ is a documented, deliberate skip for cost, revisited in 11.2), an Internet Gateway, and two private subnets in two AZs with no internet route: an RDS subnet group needs two AZs even for a single-AZ instance.
+  - Backend security group: port 80 from anywhere (API Gateway has no fixed IPs; 10.6's origin header closes direct access), port 22 from the admin IP range only (`ssh_allowed_cidr` in the git-ignored `terraform.tfvars`, at most a /24). No 443: TLS ends at API Gateway. Database security group: 5432 from the backend security group only. The VPC's default security group is stripped of all rules.
   - *Why? Because* a NAT Gateway alone costs roughly $32/month — more than the rest of this deployment combined — for a benefit (private-subnet egress) this project doesn't need yet. Skipping it isn't cutting a corner blindly; it's the same cost/benefit call a real team makes for a low-traffic service, and it's exactly the kind of trade-off the SAA exam expects you to reason through rather than always reaching for the "more secure" default.
+  - RESULT:
+  -- 17 resources applied (AWS provider 6.x, Terraform 1.17.3); a fresh plan shows no changes. VPC `10.0.0.0/16`: public `10.0.1.0/24` (us-east-1a), private `10.0.11.0/24` (1a) and `10.0.12.0/24` (1b). Cost $0.
+  -- Checked from AWS: the public route table sends `0.0.0.0/0` to the IGW, the private one has only the local route, the rules are exactly 80/any, 22/`201.182.169.0/24`, 5432/backend SG, and the default SG has none.
 
 - [ ] **10.4 Compute — single EC2 instance**
-  - Provision one `t4g.micro` (or `t3.micro`) instance via Terraform.
+  - Provision one `t4g.small` (2 GB) instance via Terraform. A `t4g.micro` (1 GB) can't hold a Kafka JVM plus Node; 10.0 measured ~500 MB idle for the stack, so 2 GB leaves room for Alloy and the image builds. Root volume gp3, ≥ 20 GB (the `build` image alone is 2.3 GB).
   - Attach an IAM instance role (least privilege) instead of long-lived access keys on the box.
-  - A user-data script installs Docker + Docker Compose, pulls the repo, and runs `docker compose up -d` — reusing the exact `docker-compose.yml` from step 1.10, unmodified.
-  - *Why? Because* ECS Fargate bills per vCPU/GB-hour continuously for an always-on container and typically costs more than one small reserved/free-tier EC2 instance running the same workload; EKS carries a flat ~$73/month control-plane charge regardless of traffic. Both are the right answer for a team running many services at real scale — which is exactly what Phase 9's local Kubernetes work teaches — but neither fits what one hobby project actually needs to pay. Reusing the existing Compose file instead of rewriting deployment tooling also means everything built in Phases 1–8 ports over unchanged.
+  - A user-data script installs Docker + Docker Compose, pulls the repo, and runs `docker compose -f docker-compose.prod.yml up -d` (10.0).
+  - *Why? Because* ECS Fargate bills per vCPU/GB-hour continuously for an always-on container and typically costs more than one small EC2 instance running the same workload; EKS carries a flat ~$73/month control-plane charge regardless of traffic. Both are the right answer for a team running many services at real scale, but neither fits what one hobby project actually needs to pay. Compose on one instance reuses the containers already built instead of new deployment tooling.
 
 - [ ] **10.5 Database — RDS PostgreSQL**
   - Provision `db.t4g.micro`/`db.t3.micro`, single-AZ (Multi-AZ deliberately skipped — see 11.2), 7-day automated backups, security group scoped to only the EC2 instance's security group.
-  - Point `config-sequelize.js` at the RDS endpoint via env vars.
+  - Point `config-sequelize.ts` at the RDS endpoint via env vars (`backend/.env.prod`, 10.0).
+  - RDS PostgreSQL 15+ defaults to `rds.force_ssl=1`: add SSL to both Sequelize configs (`dialectOptions.ssl`, verifying against the AWS RDS CA bundle) behind an env flag, so dev and tests stay without SSL. Match the engine major version to dev's `postgres:15`.
   - `DB_READ_HOST`/`DB_READ_PORT`/`DB_READ_USERNAME`/`DB_READ_PASSWORD` (4.6) are deliberately left unset here, so they fall back to this same instance — there is only one RDS instance in Phase 10, so the `readModels` connection has nothing else to point at yet. This is a documented skip, not an oversight: a second always-on instance roughly doubles DB spend for a deployment with effectively no read load, the same cost/benefit call already made for the NAT Gateway (10.3) and the ALB (10.6). Whether to actually stand one up is decided and measured in 11.8, not assumed here.
   - *Why? Because* self-managing Postgres — patching, backup scripts, failover — is real operational work that RDS removes for a few dollars a month. This is the managed-database value proposition felt directly, instead of read about.
 
 - [ ] **10.6 Public entry point + rate limiting — API Gateway (HTTP API), not ALB**
   - Create an HTTP API Gateway with an HTTP proxy integration pointing directly at the EC2 instance's public endpoint — no ALB and no VPC Link needed for a single instance.
   - Configure a Usage Plan / route throttling (burst and steady-state limits) at the gateway.
-  - *Why? Because* an Application Load Balancer bills a flat hourly rate (~$16–20/month) whether it handles 10 requests or 10 million, while an HTTP API Gateway bills per request with a generous free tier and no hourly floor — for one low-traffic instance, the ALB is pure fixed overhead this project doesn't need (11.4 stands one up deliberately, temporarily, to compare directly). This step is also where rate limiting gets its real answer: the in-process limiter from 1.9 only protects one Node process, which happens to match today's single-instance reality, but it can't see traffic arriving through any other path. Enforcing the limit at the gateway means it holds regardless of how many instances end up behind it, without the app itself needing to coordinate anything.
+  - *Why? Because* an Application Load Balancer bills a flat hourly rate (~$16–20/month) whether it handles 10 requests or 10 million, while an HTTP API Gateway bills per request with a generous free tier and no hourly floor — for one low-traffic instance, the ALB is pure fixed overhead this project doesn't need (11.4 stands one up deliberately, temporarily, to compare directly). This step is also where rate limiting gets its real answer: the in-process limiter from 1.9 only protects one Node process, which happens to match today's single-instance reality, but it can't see traffic arriving through any other path. Enforcing the limit at the gateway means it holds regardless of how many instances end up behind it, without the app itself needing to coordinate anything. Until 10.7 (after launch) adds a Lambda route, the gateway's job is HTTPS in front of the instance and this throttling.
 
 - [ ] **10.7 Lambda-backed serverless route — the real justification for API Gateway**
   - Create a second auxiliary project at `lambdas/schedule-preview/` with its own `package.json` — a standalone handler that reimplements the pure round-robin scheduling logic already proven in `GenerateGroupsPhaseMatchesInteractor` (`src/interactors/phases/generate-groups-phase-matches.bs.js`), stripped of every repository/DB dependency: given a list of player names, return the generated round-robin schedule. No database, no VPC attachment.
   - Deploy it via Terraform (`aws_lambda_function` + a minimal-permissions `aws_iam_role` for Lambda execution — no RDS/VPC access needed).
+  - Add a path-scoped `lambdas/schedule-preview/**` workflow to 10.10's CI that repackages and redeploys only this Lambda.
   - Add one Lambda proxy integration route to the API Gateway from 10.6 — e.g. `POST /api/v1/schedule-preview` — while every other route keeps its existing HTTP proxy integration to EC2.
   - *Why? Because* 10.6 introduced API Gateway to replace an ALB for cost reasons, but that alone doesn't justify API Gateway's actual purpose — routing to genuinely serverless compute. A stateless, pure-computation endpoint with no persistent connection to manage is the textbook-correct Lambda candidate: no VPC attachment, no cold-start-to-RDS latency, no state to reason about. Routing only this one path to Lambda — instead of migrating the whole API — keeps the exercise honest: API Gateway now genuinely serves two different backend types on two different routes, which is how real serverless migrations actually happen (incrementally, one bounded piece at a time), not as a wholesale rewrite.
 
@@ -762,17 +802,18 @@ Decisions:
   - Build the frontend and upload static assets to an S3 bucket configured for static website hosting; front it with CloudFront (free tier: 1TB/month for 12 months) for HTTPS and caching.
   - *Why? Because* running a second always-on server just to serve a built SPA is unnecessary cost when static hosting does the same job for cents — and it's the textbook-correct pattern for any SPA, not a shortcut taken to save money. This is what turns "a repo on GitHub" into "a working link to see the website running."
 
-- [ ] **10.9 DNS + TLS (optional)**
-  - Route53 hosted zone + ACM certificate (free) for a custom domain on both the API Gateway and the CloudFront distribution.
-  - Skippable at zero extra AWS cost using the default `*.execute-api...`/`*.cloudfront.net` URLs if a domain isn't purchased yet.
-  - *Why? Because* a custom domain is a cosmetic, professional-polish layer, not a functional requirement — worth doing for a portfolio project, but kept explicitly optional so cost never blocks the deployment from going live.
+- [ ] **10.9 DNS + TLS (custom domain)**
+  - The domain is registered in Route53, which created its hosted zone (~$0.50/month) at registration. Terraform reads it with a `data "aws_route53_zone"` lookup instead of creating one, so `terraform destroy` never deletes the zone.
+  - Serve the frontend at the apex/`www` (CloudFront) and the API at `api.<domain>` (API Gateway custom domain). ACM certificates are free and DNS-validated; the CloudFront one must be issued in `us-east-1`.
+  - Set `CORS_ORIGIN` (10.0) to the frontend origin.
+  - *Why? Because* the refresh cookie is `SameSite=Strict`: on the default `*.cloudfront.net` and `*.execute-api...` hostnames the frontend and API are cross-site, so the browser never sends the cookie and refresh fails. Two subdomains of one domain are same-site, so the cookie works without loosening it.
 
 - [ ] **10.10 CI/CD — GitHub Actions**
-  - Path-scoped workflows: a `backend/**` change runs lint/tests then redeploys to the EC2 instance (SSH or AWS SSM Run Command) with `git pull && docker compose up -d --build`; a `lambdas/schedule-preview/**` change repackages and redeploys only that Lambda; a `frontend/**` change rebuilds and syncs 10.8's S3 bucket.
+  - Path-scoped workflows: a `backend/**` change runs lint/tests then redeploys to the EC2 instance (SSH or AWS SSM Run Command) with `git pull && docker compose -f docker-compose.prod.yml up -d --build` (the migration container runs first, 10.0); a `frontend/**` change rebuilds and syncs 10.8's S3 bucket. The `lambdas/schedule-preview/**` workflow is added by 10.7, which runs after this step.
   - *Why? Because* a live link that only updates when you remember to SSH in and redeploy manually will quietly drift from the repo — this is the mechanism that keeps "the code on GitHub" and "the site that's live" telling the same story. Scoping each workflow to its own path is what the monorepo structure decision (section 2) requires in practice: without it, editing the frontend would trigger a pointless EC2 redeploy, and the Lambda would never be releasable independently of the backend.
 
 - [ ] **10.11 Production observability**
-  - Phase 6's backends (Jaeger, Prometheus, Grafana, Loki) don't fit beside the app on one micro instance. Run one Grafana Alloy agent on the EC2 instance instead: it scrapes `/metrics` and kafka-exporter, receives the app's OTLP traces and ships container logs to Grafana Cloud's free tier (Prometheus, Tempo, Loki). Sentry is unchanged (`SENTRY_DSN` in the prod env).
+  - Phase 6's backends (Jaeger, Prometheus, Grafana, Loki) don't fit beside the app on one small instance and are left out of `docker-compose.prod.yml` (10.0). Add one Grafana Alloy agent to `docker-compose.prod.yml` instead, and remove `OTEL_SDK_DISABLED` from the backend: it scrapes `/metrics` and kafka-exporter, receives the app's OTLP traces and ships container logs to Grafana Cloud's free tier (Prometheus, Tempo, Loki). Sentry is unchanged (`SENTRY_DSN` in the prod env).
   - `/metrics` has no auth (6.3) and must not be public: it reveals routes, traffic and event volumes. Serve it on a separate port that Compose doesn't publish, so only Alloy on the internal network reaches it; API Gateway routes (10.6) stay scoped to `/api/*`.
   - Sample traces (`OTEL_TRACES_SAMPLER=parentbased_traceidratio`, `OTEL_TRACES_SAMPLER_ARG`) to stay inside the free tier.
   - *Why? Because* without it the live deployment only has Sentry: the metrics, traces and logs from Phase 6 exist only locally. 11.6 (CloudWatch) covers AWS infrastructure (EC2, RDS, API Gateway), not what happens inside the app.
@@ -796,7 +837,8 @@ Decisions:
 
 - [ ] **11.3 Auto Scaling Group**
   - Wrap the EC2 instance in a Launch Template + Auto Scaling Group (min 1, max 2, scale on CPU).
-  - Compare its mechanics and cost directly against the HPA already built in Phase 9's local Kubernetes cluster.
+  - If Phase 9 is done, compare its mechanics against 9.4's HPA; otherwise run this step after 9.4.
+  - The ASG needs more than one instance to share state: move Kafka off the instance or keep max at 1 until it is.
   - *Why? Because* ASG and HPA solve the same problem — dynamic capacity — at different layers (VM vs. pod). Having built both, the difference stops being a line in a study guide and becomes something actually operated twice.
 
 - [ ] **11.4 ALB side-by-side comparison (temporary)**
@@ -870,8 +912,11 @@ Phase 1 (Foundation)
               └─► Phase 4 (CQRS)
                     └─► Phase 5 (Kafka)
                           └─► Phase 8 (AWS/LocalStack)
-                                └─► Phase 10 (Real AWS Deployment)
-                                      └─► Phase 11 (AWS Certification Deepening)
+Phase 5 + Phase 6 + Phase 7
+  └─► Phase 10 (Real AWS Deployment) ← runs right after Phase 7; needs neither
+        │                              Phase 8 nor Phase 9
+        └─► Phase 11 (AWS Certification Deepening) ← 11.5 needs 8.3's bucket;
+                                                     11.3 runs after 9.4
 Phase 1
   └─► Phase 6 (Observability)   ← can run in parallel with Phase 2-5
 Phase 2 + Phase 3
@@ -881,6 +926,8 @@ Phase 5 + Phase 6
   └─► Phase 9 (Kubernetes)      ← health checks and metrics must exist first;
                                   local-only (minikube/kind), independent of
                                   Phase 10 — Phase 10 deliberately skips EKS for cost
+
+Execution order: 1–7 → 10 (go-live: 10.0–10.6, 10.8, 10.9; then 10.10, 10.11, 10.7) → 8 → 9 → 11 → 12
 Phase 3
   └─► Phase 12 (Localization)   ← only real dependency: auth's frontend screens
                                   and verification email exist to translate.

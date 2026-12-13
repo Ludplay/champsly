@@ -39,7 +39,10 @@ services:
 
 
   champsly-backend:
-    build: ./backend
+    # The build stage has dev dependencies (tsx, nodemon); the production stage doesn't.
+    build:
+      context: ./backend
+      target: build
     ports:
       - "4001:4001"
     environment:

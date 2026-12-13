@@ -75,6 +75,15 @@ docker compose exec -e KAFKA_HEAP_OPTS=-Xmx128m champsly-kafka-2 /opt/kafka/bin/
 
 **Memory.** The full stack needs WSL2 to have 10 GB: set `[wsl2]` `memory=10GB` in `C:\Users\<user>\.wslconfig`, then run `wsl --shutdown`. The three brokers take about 1.1 GB together at idle, with a 1 GB limit each; kafka-ui is capped at 512 MB.
 
+### Production stack
+
+`docker-compose.prod.yml` (repo root, project `champsly-prod`) is the EC2 stack: a migration container, the backend's `production` image stage, one Kafka broker (RF 1) and kafka-exporter; Postgres is RDS. Its env comes from `backend/.env.prod` (git-ignored; template `backend/.env.prod.example`). The dev service builds the Dockerfile's `build` stage. To test the prod stack locally (throwaway Postgres, API on `localhost:4002`):
+
+```bash
+docker compose -f docker-compose.prod.yml -f docker-compose.prod.local.yml up -d --build
+docker compose -p champsly-prod down -v
+```
+
 ## Architecture
 
 This is a Node.js/Express REST API for managing tournaments (Champsly). It follows a clean architecture with three layers connected via **Awilix** dependency injection:
@@ -92,7 +101,7 @@ Request → Controller → Interactor (business logic) → Repository → Sequel
 
 **DI wiring:** `src/infra/config/register.js` registers every class with Awilix as `.scoped()` (one instance per request). Controllers access the container via `req.container.resolve('interactorName')`. When adding a new feature, register both the repository and all interactors in that file.
 
-**Routes:** Routes are defined under `src/infra/http/routes/v1/index.ts` and `src/infra/http/routes/v2/index.ts`. CORS is locked to `http://127.0.0.1:5173` (the frontend dev server).
+**Routes:** Routes are defined under `src/infra/http/routes/v1/index.ts` and `src/infra/http/routes/v2/index.ts`. CORS allows only the `CORS_ORIGIN` env value (`http://127.0.0.1:5173`, the frontend dev server, in dev).
 
 ## Domain Model
 

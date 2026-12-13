@@ -17,10 +17,16 @@ const testConfig: EnvConfig = {
     logging: false,
 };
 
+// No SQL logging: the outbox relay polls continuously and would flood the shipped logs.
+const productionConfig: EnvConfig = {
+    ...baseConfig,
+    logging: false,
+};
+
 const config: Record<string, EnvConfig> = {
     development: baseConfig,
     test: testConfig,
-    production: baseConfig,
+    production: productionConfig,
 };
 
 export = config;

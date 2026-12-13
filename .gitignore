@@ -5,6 +5,7 @@ node_modules/
 .env
 .env.local
 .env.*.local
+.env.prod
 
 # Build output
 dist/
@@ -34,6 +35,9 @@ Thumbs.db
 *.tfstate.*
 *.tfvars
 !*.tfvars.example
+# Saved plans (terraform plan -out) can contain secret values
+tfplan
+*.tfplan
 
 # Stray/unmanaged local artifact — root-owned leftover, not project source
 .backend/

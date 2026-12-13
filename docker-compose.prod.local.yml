@@ -1,0 +1,39 @@
+# Local-only override for testing docker-compose.prod.yml without AWS:
+#   docker compose -f docker-compose.prod.yml -f docker-compose.prod.local.yml up -d --build
+# Adds a throwaway Postgres in place of RDS, reads the committed example env file instead of
+# backend/.env.prod, and publishes the API on 4002 so it doesn't clash with the dev stack's 4001.
+# Never used on the EC2 instance.
+
+x-local-db-env: &local-db-env
+  DB_HOST: champsly-db
+  DB_PORT: "5432"
+  DB_USERNAME: champsly
+  DB_PASSWORD: local-only
+  DB_DATABASE: champsly
+
+services:
+  champsly-db:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: champsly
+      POSTGRES_PASSWORD: local-only
+      POSTGRES_DB: champsly
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U champsly -d champsly"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  champsly-migrate:
+    env_file: !override ./backend/.env.prod.example
+    environment: *local-db-env
+    depends_on:
+      champsly-db:
+        condition: service_healthy
+
+  champsly-backend:
+    env_file: !override ./backend/.env.prod.example
+    environment: *local-db-env
+    ports: !override
+      - "4002:4001"

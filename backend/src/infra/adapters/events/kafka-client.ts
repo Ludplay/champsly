@@ -4,8 +4,25 @@ import logger from '../../config/logger';
 
 const TOPIC_PARTITIONS = 3;
 export const DEAD_LETTER_SUFFIX = '.dlq';
-const TOPIC_REPLICATION_FACTOR = 3;
-const TOPIC_MIN_INSYNC_REPLICAS = '2';
+// Defaults match the 3-broker dev cluster; the single-broker production stack sets both to 1.
+const DEFAULT_TOPIC_REPLICATION_FACTOR = 3;
+const DEFAULT_TOPIC_MIN_INSYNC_REPLICAS = 2;
+
+function readPositiveIntegerEnv(name: string, defaultValue: number): number {
+    const rawValue = process.env[name];
+
+    if (rawValue === undefined || rawValue === '') {
+        return defaultValue;
+    }
+
+    const value = Number(rawValue);
+
+    if (!Number.isInteger(value) || value < 1) {
+        throw new Error(`${name} must be a positive integer, got "${rawValue}"`);
+    }
+
+    return value;
+}
 
 const PINO_LEVELS = {
     [logLevel.NOTHING]: 'silent',
@@ -18,13 +35,20 @@ const PINO_LEVELS = {
 // Every topic gets the same partitioning and durability; extraConfig adds per-topic settings
 // such as retention.ms or cleanup.policy.
 export function buildTopicConfig(topic: string, extraConfig: Record<string, string> = {}): ITopicConfig {
-    const configEntries = Object.entries({ 'min.insync.replicas': TOPIC_MIN_INSYNC_REPLICAS, ...extraConfig })
+    const replicationFactor = readPositiveIntegerEnv('KAFKA_TOPIC_REPLICATION_FACTOR', DEFAULT_TOPIC_REPLICATION_FACTOR);
+    const minInsyncReplicas = readPositiveIntegerEnv('KAFKA_TOPIC_MIN_INSYNC_REPLICAS', DEFAULT_TOPIC_MIN_INSYNC_REPLICAS);
+
+    if (minInsyncReplicas > replicationFactor) {
+        throw new Error(`KAFKA_TOPIC_MIN_INSYNC_REPLICAS (${minInsyncReplicas}) cannot exceed KAFKA_TOPIC_REPLICATION_FACTOR (${replicationFactor})`);
+    }
+
+    const configEntries = Object.entries({ 'min.insync.replicas': String(minInsyncReplicas), ...extraConfig })
         .map(([name, value]) => ({ name, value }));
 
     return {
         topic,
         numPartitions: TOPIC_PARTITIONS,
-        replicationFactor: TOPIC_REPLICATION_FACTOR,
+        replicationFactor,
         configEntries
     };
 }
