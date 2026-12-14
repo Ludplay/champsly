@@ -11,6 +11,7 @@ import routes from './routes';
 import { createHealthRouter } from './routes/health';
 import errorHandler from './middlewares/error-handler.middleware';
 import { globalLimiter, writeLimiter } from './middlewares/rate-limit.middleware';
+import { originVerify } from './middlewares/origin-verify.middleware';
 import type { Cradle } from '../config/register';
 
 // Builds the HTTP app only: no listening socket, no Kafka, no tracing setup.
@@ -28,6 +29,8 @@ export function createApp(container: AwilixContainer<Cradle>): Express {
     }
   }));
 
+  // Ahead of /metrics, so direct hits on the instance can't read it.
+  app.use(originVerify);
   // Metrics: Internal-only scrape endpoint; ahead of logging, rate limiting and CORS.
   app.get('/metrics', prometheusMetricsHandler);
   // Probes: same placement as /metrics, so they are never rate limited and create no logs or metrics.

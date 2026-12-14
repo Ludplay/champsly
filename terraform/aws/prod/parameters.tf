@@ -31,8 +31,9 @@ locals {
   }
 
   backend_secrets = {
-    DB_PASSWORD       = random_password.db_master.result
-    JWT_ACCESS_SECRET = random_password.jwt_access_secret.result
+    DB_PASSWORD          = random_password.db_master.result
+    JWT_ACCESS_SECRET    = random_password.jwt_access_secret.result
+    ORIGIN_VERIFY_SECRET = random_password.origin_verify.result
   }
 }
 

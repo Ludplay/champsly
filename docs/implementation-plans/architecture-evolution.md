@@ -723,7 +723,7 @@ Decisions:
 **Order:** Phase 10 runs directly after Phase 7, before Phases 8 and 9. It needs neither: Terraform is learned against real AWS behind the 10.1 budget alarm, and the first deployment ships no Phase 8 resources (Secrets Manager, S3 archive, SNS, notifier Lambda). Phase 8 then targets the live account or LocalStack, and Phase 9 stays local.
 
 **Go-live path:** only the steps needed for a working public URL come first; everything else runs after launch.
-1. Go live: 10.0 ✅ → 10.1 ✅ → 10.2 ✅ → 10.3 ✅ → 10.4 → 10.5 → 10.6 → 10.8 → 10.9. 10.9 gives the first fully working URL (`https://<domain>` plus `api.<domain>`; the `SameSite=Strict` refresh cookie fails on the default AWS hostnames).
+1. Go live: 10.0 ✅ → 10.1 ✅ → 10.2 ✅ → 10.3 ✅ → 10.4 ✅ → 10.5 ✅ → 10.6 → 10.8 → 10.9. 10.9 gives the first fully working URL (`https://<domain>` plus `api.<domain>`; the `SameSite=Strict` refresh cookie fails on the default AWS hostnames).
    - Until 10.10 exists, deploy by hand over SSH or SSM: `git pull && docker compose -f docker-compose.prod.yml up -d --build`.
    - Sentry is the only production observability until 10.11.
 2. After launch, in this order:
@@ -773,18 +773,25 @@ Decisions:
   -- 17 resources applied (AWS provider 6.x, Terraform 1.17.3); a fresh plan shows no changes. VPC `10.0.0.0/16`: public `10.0.1.0/24` (us-east-1a), private `10.0.11.0/24` (1a) and `10.0.12.0/24` (1b). Cost $0.
   -- Checked from AWS: the public route table sends `0.0.0.0/0` to the IGW, the private one has only the local route, the rules are exactly 80/any, 22/`201.182.169.0/24`, 5432/backend SG, and the default SG has none.
 
-- [ ] **10.4 Compute — single EC2 instance**
-  - Provision one `t4g.small` (2 GB) instance via Terraform. A `t4g.micro` (1 GB) can't hold a Kafka JVM plus Node; 10.0 measured ~500 MB idle for the stack, so 2 GB leaves room for Alloy and the image builds. Root volume gp3, ≥ 20 GB (the `build` image alone is 2.3 GB).
-  - Attach an IAM instance role (least privilege) instead of long-lived access keys on the box.
-  - A user-data script installs Docker + Docker Compose, pulls the repo, and runs `docker compose -f docker-compose.prod.yml up -d` (10.0).
+- [✅] **10.4 Compute — single EC2 instance**
+  - Provision one `t4g.small` (2 GB) instance via Terraform. A `t4g.micro` (1 GB) can't hold a Kafka JVM plus Node; 10.0 measured ~500 MB idle for the stack, so 2 GB leaves room for Alloy and the image builds. Root volume gp3, ≥ 20 GB (the `build` image alone is 2.3 GB). Amazon Linux 2023 (ARM), IMDSv2 only, an Elastic IP, and a 2 GB swap file for image builds.
+  - Attach an IAM instance role (least privilege) instead of long-lived access keys on the box: read `/champsly/prod/backend/*` in Parameter Store, plus `AmazonSSMManagedInstanceCore` as a fallback shell. Login is SSH with the `champsly-prod` key from the admin IP range (10.3).
+  - `first-boot-setup.sh.tftpl` (user data) installs Docker, Compose and Buildx, clones the repo to `/opt/champsly`, runs `deploy/render-env.sh` (Parameter Store → `backend/.env.prod`) and `docker compose -f docker-compose.prod.yml up -d --build` (10.0). Manual redeploys: `sudo /opt/champsly/deploy/deploy-backend.sh`.
   - *Why? Because* ECS Fargate bills per vCPU/GB-hour continuously for an always-on container and typically costs more than one small EC2 instance running the same workload; EKS carries a flat ~$73/month control-plane charge regardless of traffic. Both are the right answer for a team running many services at real scale, but neither fits what one hobby project actually needs to pay. Compose on one instance reuses the containers already built instead of new deployment tooling.
+  - RESULT:
+  -- Applied together with 10.5 (30 resources); the instance depends on the parameters, so its first boot always finds the RDS endpoint. Instance `i-08904c3a5901e4f79`, Elastic IP `13.219.151.10`, us-east-1a; first boot ~8 min, SSM agent online.
+  -- Idle: backend 107 MB, Kafka 365 MB, exporter 5 MB, 817 MB available. The first start logged the known Kafka "coordinator loading" errors for ~3 s, then all 4 consumer groups joined.
 
-- [ ] **10.5 Database — RDS PostgreSQL**
+- [✅] **10.5 Database — RDS PostgreSQL**
   - Provision `db.t4g.micro`/`db.t3.micro`, single-AZ (Multi-AZ deliberately skipped — see 11.2), 7-day automated backups, security group scoped to only the EC2 instance's security group.
   - Point `config-sequelize.ts` at the RDS endpoint via env vars (`backend/.env.prod`, 10.0).
   - RDS PostgreSQL 15+ defaults to `rds.force_ssl=1`: add SSL to both Sequelize configs (`dialectOptions.ssl`, verifying against the AWS RDS CA bundle) behind an env flag, so dev and tests stay without SSL. Match the engine major version to dev's `postgres:15`.
   - `DB_READ_HOST`/`DB_READ_PORT`/`DB_READ_USERNAME`/`DB_READ_PASSWORD` (4.6) are deliberately left unset here, so they fall back to this same instance — there is only one RDS instance in Phase 10, so the `readModels` connection has nothing else to point at yet. This is a documented skip, not an oversight: a second always-on instance roughly doubles DB spend for a deployment with effectively no read load, the same cost/benefit call already made for the NAT Gateway (10.3) and the ALB (10.6). Whether to actually stand one up is decided and measured in 11.8, not assumed here.
+  - Every production env value lives in SSM Parameter Store under `/champsly/prod/backend/` (`String`, secrets as `SecureString`), written by Terraform; the DB and JWT secrets are generated with `random_password`. `SENTRY_DSN` is added by hand.
   - *Why? Because* self-managing Postgres — patching, backup scripts, failover — is real operational work that RDS removes for a few dollars a month. This is the managed-database value proposition felt directly, instead of read about.
+  - RESULT:
+  -- `champsly-prod` (Postgres 15.17, `db.t4g.micro`, us-east-1a): encrypted, not public, 7-day backups, deletion protection; 17 `String` + 2 `SecureString` parameters. Migrations ran from the instance over TLS 1.2, verified against `rds-ca-rsa2048-g1`; `/health/ready` reports database, read database and Kafka up.
+  -- `DB_SSL`/`DB_SSL_CA_PATH` turn on TLS in both Sequelize configs (`db-ssl-options.ts`); the CA bundle is in both images. Fresh plan: no changes. Cost so far ≈ $31.50/month.
 
 - [ ] **10.6 Public entry point + rate limiting — API Gateway (HTTP API), not ALB**
   - Create an HTTP API Gateway with an HTTP proxy integration pointing directly at the EC2 instance's public endpoint — no ALB and no VPC Link needed for a single instance.

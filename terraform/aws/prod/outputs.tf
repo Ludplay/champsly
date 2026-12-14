@@ -37,3 +37,11 @@ output "ssh_command" {
 output "database_endpoint" {
   value = aws_db_instance.main.address
 }
+
+output "api_endpoint" {
+  value = aws_apigatewayv2_api.main.api_endpoint
+}
+
+output "api_base_url" {
+  value = "${aws_apigatewayv2_api.main.api_endpoint}/api/v1"
+}
