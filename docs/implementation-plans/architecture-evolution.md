@@ -723,7 +723,7 @@ Decisions:
 **Order:** Phase 10 runs directly after Phase 7, before Phases 8 and 9. It needs neither: Terraform is learned against real AWS behind the 10.1 budget alarm, and the first deployment ships no Phase 8 resources (Secrets Manager, S3 archive, SNS, notifier Lambda). Phase 8 then targets the live account or LocalStack, and Phase 9 stays local.
 
 **Go-live path:** only the steps needed for a working public URL come first; everything else runs after launch.
-1. Go live: 10.0 ✅ → 10.1 ✅ → 10.2 ✅ → 10.3 ✅ → 10.4 ✅ → 10.5 ✅ → 10.6 → 10.8 → 10.9. 10.9 gives the first fully working URL (`https://<domain>` plus `api.<domain>`; the `SameSite=Strict` refresh cookie fails on the default AWS hostnames).
+1. Go live: 10.0 ✅ → 10.1 ✅ → 10.2 ✅ → 10.3 ✅ → 10.4 ✅ → 10.5 ✅ → 10.6 ✅ → 10.8 ✅ → 10.9 ✅. 10.9 gives the first fully working URL (`https://<domain>` plus `api.<domain>`; the `SameSite=Strict` refresh cookie fails on the default AWS hostnames).
    - Until 10.10 exists, deploy by hand over SSH or SSM: `git pull && docker compose -f docker-compose.prod.yml up -d --build`.
    - Sentry is the only production observability until 10.11.
 2. After launch, in this order:
@@ -793,10 +793,14 @@ Decisions:
   -- `champsly-prod` (Postgres 15.17, `db.t4g.micro`, us-east-1a): encrypted, not public, 7-day backups, deletion protection; 17 `String` + 2 `SecureString` parameters. Migrations ran from the instance over TLS 1.2, verified against `rds-ca-rsa2048-g1`; `/health/ready` reports database, read database and Kafka up.
   -- `DB_SSL`/`DB_SSL_CA_PATH` turn on TLS in both Sequelize configs (`db-ssl-options.ts`); the CA bundle is in both images. Fresh plan: no changes. Cost so far ≈ $31.50/month.
 
-- [ ] **10.6 Public entry point + rate limiting — API Gateway (HTTP API), not ALB**
-  - Create an HTTP API Gateway with an HTTP proxy integration pointing directly at the EC2 instance's public endpoint — no ALB and no VPC Link needed for a single instance.
-  - Configure a Usage Plan / route throttling (burst and steady-state limits) at the gateway.
+- [✅] **10.6 Public entry point + rate limiting — API Gateway (HTTP API), not ALB**
+  - Create an HTTP API Gateway with an HTTP proxy integration pointing directly at the EC2 instance's public endpoint — no ALB and no VPC Link needed for a single instance. Only `ANY /api/{proxy+}` is routed; `/metrics` and `/health*` never are.
+  - Throttle at the `$default` stage (burst and steady-state limits): HTTP APIs have no Usage Plans.
+  - The integration overwrites two headers: `x-origin-verify` (a generated secret, also in Parameter Store as `ORIGIN_VERIFY_SECRET`) and `x-client-ip` (`$context.identity.sourceIp`). The backend returns 403 without the secret (except `/health*`), and its rate limiters key on `x-client-ip` while the secret is set. HTTP APIs send `Forwarded`, not `X-Forwarded-For`, so `trust proxy` doesn't help here.
   - *Why? Because* an Application Load Balancer bills a flat hourly rate (~$16–20/month) whether it handles 10 requests or 10 million, while an HTTP API Gateway bills per request with a generous free tier and no hourly floor — for one low-traffic instance, the ALB is pure fixed overhead this project doesn't need (11.4 stands one up deliberately, temporarily, to compare directly). This step is also where rate limiting gets its real answer: the in-process limiter from 1.9 only protects one Node process, which happens to match today's single-instance reality, but it can't see traffic arriving through any other path. Enforcing the limit at the gateway means it holds regardless of how many instances end up behind it, without the app itself needing to coordinate anything. Until 10.7 (after launch) adds a Lambda route, the gateway's job is HTTPS in front of the instance and this throttling.
+  - RESULT:
+  -- API `4rr6nwl0y9` (`https://4rr6nwl0y9.execute-api.us-east-1.amazonaws.com`), 50 req/s steady, 100 burst, access logs in `/champsly/prod/api-gateway` (14 days); ≈ $0.06/month. Direct calls to the instance (`/metrics` included) now return 403, `/health/ready` 200, the gateway 200; a forged `X-Client-Ip` stays in the caller's own rate-limit bucket.
+  -- pino-http logged every header, so the first secret leaked into logs: pino now redacts it, `authorization`, `cookie` and `set-cookie`, and the secret was rotated. Gateway → instance is still plain HTTP (VPC Link: 11.x).
 
 - [ ] **10.7 Lambda-backed serverless route — the real justification for API Gateway**
   - Create a second auxiliary project at `lambdas/schedule-preview/` with its own `package.json` — a standalone handler that reimplements the pure round-robin scheduling logic already proven in `GenerateGroupsPhaseMatchesInteractor` (`src/interactors/phases/generate-groups-phase-matches.bs.js`), stripped of every repository/DB dependency: given a list of player names, return the generated round-robin schedule. No database, no VPC attachment.
@@ -805,15 +809,21 @@ Decisions:
   - Add one Lambda proxy integration route to the API Gateway from 10.6 — e.g. `POST /api/v1/schedule-preview` — while every other route keeps its existing HTTP proxy integration to EC2.
   - *Why? Because* 10.6 introduced API Gateway to replace an ALB for cost reasons, but that alone doesn't justify API Gateway's actual purpose — routing to genuinely serverless compute. A stateless, pure-computation endpoint with no persistent connection to manage is the textbook-correct Lambda candidate: no VPC attachment, no cold-start-to-RDS latency, no state to reason about. Routing only this one path to Lambda — instead of migrating the whole API — keeps the exercise honest: API Gateway now genuinely serves two different backend types on two different routes, which is how real serverless migrations actually happen (incrementally, one bounded piece at a time), not as a wholesale rewrite.
 
-- [ ] **10.8 Frontend hosting — S3 + CloudFront**
-  - Build the frontend and upload static assets to an S3 bucket configured for static website hosting; front it with CloudFront (free tier: 1TB/month for 12 months) for HTTPS and caching.
+- [✅] **10.8 Frontend hosting — S3 + CloudFront**
+  - Build the frontend and upload it to a **private** S3 bucket, read only by CloudFront through Origin Access Control (S3 static website hosting is HTTP-only and needs a public bucket). CloudFront (always-free tier: 1 TB/month) gives HTTPS and caching; 403/404 from S3 serve `index.html`, so deep links like `/verify-email` work.
+  - `deploy/deploy-frontend.sh` builds the committed `HEAD` (never the working tree) with `VITE_API_URL` from the Terraform outputs, uploads hashed bundles as immutable and `index.html` as `no-cache`, then invalidates CloudFront.
   - *Why? Because* running a second always-on server just to serve a built SPA is unnecessary cost when static hosting does the same job for cents — and it's the textbook-correct pattern for any SPA, not a shortcut taken to save money. This is what turns "a repo on GitHub" into "a working link to see the website running."
+  - RESULT:
+  -- Bucket `champsly-prod-frontend-2f8156ac`, distribution `E39VBLI5YQWK84` (`https://d289nbb18pxgy3.cloudfront.net`, ~3 min to deploy); ≈ $0.01/month. Checked: HTTPS redirect, Brotli, cache headers, deep link 200, the bucket 403 when called directly.
+  -- API calls from this origin are blocked by CORS (`CORS_ORIGIN=https://champsly.com`, no `Allow-Credentials`) until 10.9.
 
-- [ ] **10.9 DNS + TLS (custom domain)**
+- [✅] **10.9 DNS + TLS (custom domain)**
   - The domain is registered in Route53, which created its hosted zone (~$0.50/month) at registration. Terraform reads it with a `data "aws_route53_zone"` lookup instead of creating one, so `terraform destroy` never deletes the zone.
   - Serve the frontend at the apex/`www` (CloudFront) and the API at `api.<domain>` (API Gateway custom domain). ACM certificates are free and DNS-validated; the CloudFront one must be issued in `us-east-1`.
-  - Set `CORS_ORIGIN` (10.0) to the frontend origin.
+  - Set `CORS_ORIGIN` (10.0) to the frontend origin, and send `Access-Control-Allow-Credentials` (`cors({ credentials: true })`): the SPA calls the API cross-origin with `withCredentials`. A CloudFront Function redirects `www` to the apex, so the page's origin always matches the single `CORS_ORIGIN`.
   - *Why? Because* the refresh cookie is `SameSite=Strict`: on the default `*.cloudfront.net` and `*.execute-api...` hostnames the frontend and API are cross-site, so the browser never sends the cookie and refresh fails. Two subdomains of one domain are same-site, so the cookie works without loosening it.
+  - RESULT:
+  -- One ACM certificate (apex, `www`, `api`), DNS-validated in ~1 min; `api.champsly.com` → API Gateway, `champsly.com`/`www` (A + AAAA) → CloudFront; 13 resources, ≈ $0.50/month (the zone). Verified: valid HTTPS on all three, `www` 301 to the apex keeping path and query, deep link 200, `/metrics` not routed.
 
 - [ ] **10.10 CI/CD — GitHub Actions**
   - Path-scoped workflows: a `backend/**` change runs lint/tests then redeploys to the EC2 instance (SSH or AWS SSM Run Command) with `git pull && docker compose -f docker-compose.prod.yml up -d --build` (the migration container runs first, 10.0); a `frontend/**` change rebuilds and syncs 10.8's S3 bucket. The `lambdas/schedule-preview/**` workflow is added by 10.7, which runs after this step.
